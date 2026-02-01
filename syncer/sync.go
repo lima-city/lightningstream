@@ -257,61 +257,64 @@ func (s *Syncer) syncLoop(ctx context.Context, env *lmdb.Env, r *receiver.Receiv
 			}
 		}
 
-		// Check if we need to do a periodic snapshot
-		snapshotOverdue := false
-		if dt := time.Since(s.lastSnapshotTime); forceSnapshotEnabled && dt > forceSnapshotInterval {
-			snapshotOverdue = true
-			if s.hooks.SnapshotOverdue != nil {
-				if err := s.hooks.SnapshotOverdue(); err != nil {
-					return err
-				}
-			}
-			s.events.SnapshotOverdue.Publish(struct{}{})
-			logrus.WithField(
-				"last_snapshot_time_passed", dt.Round(time.Second).String(),
-			).Info("Snapshot overdue, forcing one")
-		}
-
-		// Check for change in local LMDB
-		info, err := env.Info()
-		if err != nil {
-			return err
-		}
-		s.l.WithFields(logrus.Fields{
-			"info.LastTxnID":  info.LastTxnID,
-			"lastSyncedTxnID": lastSyncedTxnID,
-		}).Trace("Checking if TxnID changed")
-		if header.TxnID(info.LastTxnID) > lastSyncedTxnID || snapshotOverdue {
-			// We have data to snapshot, or we have not performed a snapshot
-			// yet after startup.
-			if waitingForInstances.Contains(ownInstanceID) {
-				// We must not store a snapshot before we have loaded our own
-				// snapshot, because if we started with an empty LMDB, we
-				// could write a snapshot that loses data that was only in our
-				// own older snapshot. This could happen in this process is
-				// terminated after writing this snapshot, and before loading
-				// its old one (triggered at beginning with RunOnce) and
-				// subsequently writing another snapshot.
-				// This guarantee does not hold in shadow mode, because
-				// every load there can trigger a snapshot store.
-				// TODO: Can we fix this for shadow mode?
-				s.l.Info("Waiting to load own old snapshot before writing a new one")
-			} else {
-				lastSyncedTxnID = header.TxnID(info.LastTxnID)
-				s.l.WithField("LastTxnID", lastSyncedTxnID).Debug("LMDB changed locally, syncing")
-
-				// Store snapshot
-				if hasDataAtStart || lastSyncedTxnID > 0 {
-					actualTxnID, err := s.SendOnce(ctx, env)
-					if err != nil {
+		// Skip local snapshot creation/sending in receive-only mode
+		if !s.opt.ReceiveOnly {
+			// Check if we need to do a periodic snapshot
+			snapshotOverdue := false
+			if dt := time.Since(s.lastSnapshotTime); forceSnapshotEnabled && dt > forceSnapshotInterval {
+				snapshotOverdue = true
+				if s.hooks.SnapshotOverdue != nil {
+					if err := s.hooks.SnapshotOverdue(); err != nil {
 						return err
 					}
-					lastSyncedTxnID = actualTxnID
-					// Start tracker: Initial snapshot stored
-					s.startTracker.SetPassedInitialStore()
-				} else if !warnedEmpty {
-					s.l.Warn("LMDB is empty, waiting for data")
-					warnedEmpty = true
+				}
+				s.events.SnapshotOverdue.Publish(struct{}{})
+				logrus.WithField(
+					"last_snapshot_time_passed", dt.Round(time.Second).String(),
+				).Info("Snapshot overdue, forcing one")
+			}
+
+			// Check for change in local LMDB
+			info, err := env.Info()
+			if err != nil {
+				return err
+			}
+			s.l.WithFields(logrus.Fields{
+				"info.LastTxnID":  info.LastTxnID,
+				"lastSyncedTxnID": lastSyncedTxnID,
+			}).Trace("Checking if TxnID changed")
+			if header.TxnID(info.LastTxnID) > lastSyncedTxnID || snapshotOverdue {
+				// We have data to snapshot, or we have not performed a snapshot
+				// yet after startup.
+				if waitingForInstances.Contains(ownInstanceID) {
+					// We must not store a snapshot before we have loaded our own
+					// snapshot, because if we started with an empty LMDB, we
+					// could write a snapshot that loses data that was only in our
+					// own older snapshot. This could happen in this process is
+					// terminated after writing this snapshot, and before loading
+					// its old one (triggered at beginning with RunOnce) and
+					// subsequently writing another snapshot.
+					// This guarantee does not hold in shadow mode, because
+					// every load there can trigger a snapshot store.
+					// TODO: Can we fix this for shadow mode?
+					s.l.Info("Waiting to load own old snapshot before writing a new one")
+				} else {
+					lastSyncedTxnID = header.TxnID(info.LastTxnID)
+					s.l.WithField("LastTxnID", lastSyncedTxnID).Debug("LMDB changed locally, syncing")
+
+					// Store snapshot
+					if hasDataAtStart || lastSyncedTxnID > 0 {
+						actualTxnID, err := s.SendOnce(ctx, env)
+						if err != nil {
+							return err
+						}
+						lastSyncedTxnID = actualTxnID
+						// Start tracker: Initial snapshot stored
+						s.startTracker.SetPassedInitialStore()
+					} else if !warnedEmpty {
+						s.l.Warn("LMDB is empty, waiting for data")
+						warnedEmpty = true
+					}
 				}
 			}
 		}
