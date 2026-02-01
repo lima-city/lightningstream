@@ -36,6 +36,32 @@ func (s *Syncer) SendOnce(ctx context.Context, env *lmdb.Env) (txnID header.TxnI
 
 	schemaTracksChanges := s.lc.SchemaTracksChanges
 
+	// Determine if we should send a delta snapshot
+	// Delta snapshots are only supported with schema_tracks_changes=true
+	// because shadow DBIs don't track per-record TxnIDs properly
+	deltaEnabled := s.c.DeltaSnapshots.Enabled && schemaTracksChanges
+	var sendDelta bool
+	var baseTxnID header.TxnID
+	var fullRequestHonored bool
+	if deltaEnabled {
+		baseTxnID = s.deltaState.GetLastSentTxnID()
+		sendDelta = !s.deltaState.ShouldSendFull(0, s.c.DeltaSnapshots.ForceFullInterval)
+		// Note: We pass 0 for currentTxnID here because we don't know it yet.
+		// The TxnID reset check will be done again after we get the actual TxnID.
+
+		// Check if any receivers have requested a full snapshot
+		if sendDelta {
+			hasRequest, err := s.fullRequestManager.CheckRequests(ctx)
+			if err != nil {
+				s.l.WithError(err).Warn("Failed to check full snapshot requests")
+			} else if hasRequest {
+				s.l.Info("Honoring full snapshot request from receiver")
+				sendDelta = false
+				fullRequestHonored = true
+			}
+		}
+	}
+
 	txnRawRead := false
 	var inTxn func(lmdb.TxnOp) error
 	if schemaTracksChanges {
@@ -79,6 +105,50 @@ func (s *Syncer) SendOnce(ctx context.Context, env *lmdb.Env) (txnID header.TxnI
 		// If we update, it may be higher than from Info
 		txnID = header.TxnID(txn.ID())
 		s.l.WithField("txnID", txnID).Debug("Started dump of transaction")
+
+		// Re-check delta eligibility now that we have the actual TxnID
+		if sendDelta && txnID < baseTxnID {
+			// LMDB was reset, fall back to full snapshot
+			s.l.WithFields(logrus.Fields{
+				"current_txn_id": txnID,
+				"base_txn_id":    baseTxnID,
+			}).Info("LMDB TxnID went backwards, sending full snapshot instead of delta")
+			sendDelta = false
+		}
+
+		// Set up delta filtering if we're sending a delta
+		if sendDelta {
+			msg.Meta.FromLmdbTxnID = int64(baseTxnID)
+
+			// Set CompatVersion to require delta-aware receivers.
+			// Old receivers (FormatVersion < 4) will reject this snapshot
+			// with an "unsupported format version" error instead of incorrectly
+			// applying it as a full snapshot, which would cause data loss.
+			msg.CompatVersion = snapshot.DeltaCompatFormatVersion
+
+			// Save original filter hook and set up delta filter
+			origFilter := s.hooks.FilterReadDBI
+			s.hooks.FilterReadDBI = func(p hooks.FilterReadDBIParams) bool {
+				// Only include entries modified after the base TxnID
+				if p.TxnID <= baseTxnID {
+					return false
+				}
+				// Also apply any existing filter
+				if origFilter != nil {
+					return origFilter(p)
+				}
+				return true
+			}
+			// Restore original filter after transaction completes
+			defer func() {
+				s.hooks.FilterReadDBI = origFilter
+			}()
+
+			s.l.WithFields(logrus.Fields{
+				"base_txn_id":    baseTxnID,
+				"current_txn_id": txnID,
+			}).Debug("Sending delta snapshot")
+		}
 
 		// First update the shadow dbs
 		if !schemaTracksChanges {
@@ -240,6 +310,12 @@ func (s *Syncer) SendOnce(ctx context.Context, env *lmdb.Env) (txnID header.TxnI
 		compressionRatio = fmt.Sprintf("1:%.2f", r)
 	}
 
+	// Determine snapshot type for logging
+	snapshotType := "full"
+	if sendDelta {
+		snapshotType = "delta"
+	}
+
 	s.l.WithFields(logrus.Fields{
 		"time_acquire":      utils.TimeDiff(tTxnAcquire, t0),
 		"time_copy_shadow":  tShadow.Sub(tTxnAcquire).Round(time.Millisecond),
@@ -253,11 +329,39 @@ func (s *Syncer) SendOnce(ctx context.Context, env *lmdb.Env) (txnID header.TxnI
 		"snapshot_size":     datasize.ByteSize(len(out)).HumanReadable(),
 		"snapshot_name":     name,
 		"snapshot_kind":     ni.Kind,
+		"snapshot_type":     snapshotType,
 		"txnID":             txnID,
 	}).Info("Stored snapshot")
 
 	if ni.Kind == snapshot.KindSnapshot {
 		s.lastSnapshotTime = time.Now()
+	}
+
+	// Update delta state after successful upload
+	if deltaEnabled {
+		wasFull := !sendDelta
+		s.deltaState.SetLastSent(txnID, name, wasFull)
+		if err := s.deltaState.Save(); err != nil {
+			s.l.WithError(err).Warn("Failed to save delta state")
+			// Don't return error - the snapshot was stored successfully
+		}
+
+		// Update metrics
+		if wasFull {
+			metricFullSnapshotsSent.WithLabelValues(s.name).Inc()
+		} else {
+			metricDeltaSnapshotsSent.WithLabelValues(s.name).Inc()
+		}
+
+		// Clear full snapshot request markers after sending a full
+		if wasFull {
+			if err := s.fullRequestManager.ClearRequests(ctx); err != nil {
+				s.l.WithError(err).Warn("Failed to clear full snapshot request markers")
+			}
+			if fullRequestHonored {
+				metricDeltaFullRequestsHonored.WithLabelValues(s.name).Inc()
+			}
+		}
 	}
 
 	// Tell the cleaner which snapshots made by other instances have been

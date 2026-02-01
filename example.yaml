@@ -227,6 +227,31 @@ sweeper:
   #retention_load_cutoff_duration: 0
 
 
+# Delta/incremental snapshots configuration.
+# When enabled, LS sends only entries that changed since the last successful
+# snapshot upload, significantly reducing bandwidth and storage usage.
+#
+# IMPORTANT: Delta snapshots require schema_tracks_changes=true for ALL
+# databases being synced. They are NOT compatible with shadow database mode.
+#
+# WARNING: All LS instances MUST be upgraded to a version supporting delta
+# snapshots BEFORE enabling this feature. Older instances will incorrectly
+# apply delta snapshots as full snapshots, causing data loss.
+#
+# See docs/delta-snapshots.md for detailed documentation.
+delta_snapshots:
+  # Enable delta snapshots. Only enable after ALL instances are upgraded.
+  # Default: false
+  #enabled: false
+
+  # Force a full snapshot at this interval, even when deltas are enabled.
+  # This ensures receivers can recover from delta chain breaks (e.g., if they
+  # miss some snapshots due to downtime or network issues).
+  # Lower values provide faster recovery but use more bandwidth.
+  # Default: 1h
+  #force_full_interval: 1h
+
+
 # Storage configures where LS stores its snapshots
 storage:
   # For the available backend types and options, please

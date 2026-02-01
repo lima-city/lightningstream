@@ -30,6 +30,34 @@ var (
 			Help: "Number of failed cleaner delete calls",
 		},
 	)
+	metricDeltaChainProtected = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "lightningstream_cleaner_delta_chain_protected",
+			Help: "Number of snapshots protected as part of delta chain (per instance)",
+		},
+		[]string{"lmdb", "instance"},
+	)
+	metricMetaCacheSize = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "lightningstream_cleaner_meta_cache_size",
+			Help: "Number of snapshot metadata entries in cache",
+		},
+		[]string{"lmdb"},
+	)
+	metricMetaLoadCalls = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "lightningstream_cleaner_meta_load_total",
+			Help: "Number of snapshot metadata load operations",
+		},
+		[]string{"lmdb"},
+	)
+	metricMetaLoadFailed = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "lightningstream_cleaner_meta_load_failed_total",
+			Help: "Number of failed snapshot metadata load operations",
+		},
+		[]string{"lmdb"},
+	)
 )
 
 func init() {
@@ -37,4 +65,8 @@ func init() {
 	prometheus.MustRegister(metricListFailed)
 	prometheus.MustRegister(metricDeleteCalls)
 	prometheus.MustRegister(metricDeleteFailed)
+	prometheus.MustRegister(metricDeltaChainProtected)
+	prometheus.MustRegister(metricMetaCacheSize)
+	prometheus.MustRegister(metricMetaLoadCalls)
+	prometheus.MustRegister(metricMetaLoadFailed)
 }

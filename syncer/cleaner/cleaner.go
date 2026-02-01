@@ -14,6 +14,17 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// snapshotMetaInfo caches the delta-related metadata for a snapshot
+type snapshotMetaInfo struct {
+	LmdbTxnID     int64 // TxnID of this snapshot
+	FromLmdbTxnID int64 // Base TxnID (0 = full snapshot, >0 = delta)
+}
+
+// IsDelta returns true if this snapshot is a delta (depends on a previous snapshot)
+func (s snapshotMetaInfo) IsDelta() bool {
+	return s.FromLmdbTxnID > 0
+}
+
 func New(name string, st simpleblob.Interface, cc config.Cleanup, logger logrus.FieldLogger) *Worker {
 	return &Worker{
 		st:               st,
@@ -25,6 +36,7 @@ func New(name string, st simpleblob.Interface, cc config.Cleanup, logger logrus.
 		snapFirstSeen:    map[string]time.Time{},
 		mu:               sync.Mutex{},
 		lastByInstance:   map[string]time.Time{},
+		snapshotMetaCache: map[string]snapshotMetaInfo{},
 	}
 }
 
@@ -39,12 +51,15 @@ type Worker struct {
 	snapFirstSeen    map[string]time.Time
 	conf             config.Cleanup
 
-	// mu protects lastByInstance
+	// mu protects lastByInstance and snapshotMetaCache
 	mu sync.Mutex
 	// lastByInstance tracks the last snapshot loaded by instance and
 	// successfully committed to a snapshot, so that the cleaner can make safe
 	// decisions about when to remove stale snapshots.
 	lastByInstance map[string]time.Time
+	// snapshotMetaCache caches the delta metadata for snapshots to avoid
+	// re-downloading them on every cleanup run
+	snapshotMetaCache map[string]snapshotMetaInfo
 }
 
 // SetCommitted records the snapshot time of the last snapshots loaded
@@ -64,6 +79,57 @@ func (w *Worker) GetCommitted(instance string) time.Time {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.lastByInstance[instance]
+}
+
+// getSnapshotMeta returns the cached metadata for a snapshot, or downloads
+// and caches it if not available. Returns an error if the snapshot cannot be loaded.
+// Uses streaming decompression with a limited buffer to avoid OOM on large snapshots.
+func (w *Worker) getSnapshotMeta(ctx context.Context, filename string) (snapshotMetaInfo, error) {
+	w.mu.Lock()
+	if info, exists := w.snapshotMetaCache[filename]; exists {
+		w.mu.Unlock()
+		return info, nil
+	}
+	w.mu.Unlock()
+
+	// Download and parse the snapshot metadata
+	data, err := w.st.Load(ctx, filename)
+	if err != nil {
+		metricMetaLoadFailed.WithLabelValues(w.name).Inc()
+		return snapshotMetaInfo{}, err
+	}
+	metricMetaLoadCalls.WithLabelValues(w.name).Inc()
+
+	// Use streaming version to avoid OOM on large snapshots
+	meta, err := snapshot.LoadMetaOnlyStreaming(data)
+	if err != nil {
+		return snapshotMetaInfo{}, err
+	}
+
+	info := snapshotMetaInfo{
+		LmdbTxnID:     meta.LmdbTxnID,
+		FromLmdbTxnID: meta.FromLmdbTxnID,
+	}
+
+	// Cache the result
+	w.mu.Lock()
+	w.snapshotMetaCache[filename] = info
+	w.mu.Unlock()
+
+	return info, nil
+}
+
+// clearMetaCache removes entries from the metadata cache for snapshots that
+// no longer exist in storage
+func (w *Worker) clearMetaCache(existingSnapshots map[string]bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for filename := range w.snapshotMetaCache {
+		if !existingSnapshots[filename] {
+			delete(w.snapshotMetaCache, filename)
+		}
+	}
+	metricMetaCacheSize.WithLabelValues(w.name).Set(float64(len(w.snapshotMetaCache)))
 }
 
 func (w *Worker) Run(ctx context.Context) error {
@@ -186,9 +252,134 @@ func (w *Worker) RunOnce(ctx context.Context, now time.Time) error {
 		return continueEvaluation
 	})
 
+	// Delta chain protection: Keep at least one full snapshot per instance
+	// plus all deltas that depend on it.
+	//
+	// First, check which instances already have a full snapshot being kept
+	// (outside of removal candidates). If so, we don't need to protect the old chain.
+	instanceHasKeptFull := make(map[string]bool)
+	for instance := range seenInstances {
+		// Find the newest snapshot for this instance that we're keeping
+		// (it was filtered out earlier, so we need to check all snapshots)
+		for _, name := range names {
+			ni, err := snapshot.ParseName(name)
+			if err != nil || ni.Kind != snapshot.KindSnapshot || ni.InstanceID != instance {
+				continue
+			}
+			// Check if this is one we're keeping (not in removal candidates)
+			isCandidate := false
+			for _, rc := range removalCandidates {
+				if rc.FullName == ni.FullName {
+					isCandidate = true
+					break
+				}
+			}
+			if isCandidate {
+				continue
+			}
+			// This snapshot is being kept - check if it's a full snapshot
+			meta, err := w.getSnapshotMeta(ctx, ni.FullName)
+			if err != nil {
+				w.l.WithError(err).WithField("snapshot", ni.FullName).
+					Debug("Could not load metadata for kept snapshot")
+				continue
+			}
+			if !meta.IsDelta() {
+				instanceHasKeptFull[instance] = true
+				break
+			}
+		}
+	}
+
+	// Group remaining candidates by instance to find the delta chain base
+	candidatesByInstance := make(map[string][]snapshot.NameInfo)
+	for _, ni := range removalCandidates {
+		candidatesByInstance[ni.InstanceID] = append(candidatesByInstance[ni.InstanceID], ni)
+	}
+
+	// For each instance, determine if we need to protect the delta chain
+	protectedSnapshots := make(map[string]bool)
+	for instance, candidates := range candidatesByInstance {
+		// If we're already keeping a full snapshot for this instance,
+		// we don't need to protect the old chain in candidates
+		if instanceHasKeptFull[instance] {
+			w.l.WithField("instance", instance).
+				Debug("Instance already has a full snapshot being kept, not protecting old chain")
+			continue
+		}
+
+		// Candidates are already sorted newest-first from the earlier sort
+		// Find the most recent full snapshot
+		var mostRecentFullIdx = -1
+		var metaLoadFailed bool
+		for i, ni := range candidates {
+			meta, err := w.getSnapshotMeta(ctx, ni.FullName)
+			if err != nil {
+				w.l.WithError(err).WithField("snapshot", ni.FullName).
+					Warn("Could not load snapshot metadata, protecting all candidates to be safe")
+				// If we can't load metadata, we can't determine the delta chain.
+				// Be conservative: protect all candidates to avoid breaking recovery.
+				metaLoadFailed = true
+				break
+			}
+			if !meta.IsDelta() {
+				// Found a full snapshot
+				mostRecentFullIdx = i
+				break
+			}
+		}
+
+		// If we couldn't load metadata, protect all candidates (conservative approach)
+		if metaLoadFailed {
+			w.l.WithField("instance", instance).
+				Warn("Protecting all candidates due to metadata load failure")
+			for _, ni := range candidates {
+				protectedSnapshots[ni.FullName] = true
+			}
+			metricDeltaChainProtected.WithLabelValues(w.name, instance).Set(float64(len(candidates)))
+			continue
+		}
+
+		if mostRecentFullIdx >= 0 {
+			// Protect the full snapshot and all deltas that came after it
+			// (which are earlier in the list since it's sorted newest-first)
+			protectedCount := mostRecentFullIdx + 1
+			for i := 0; i <= mostRecentFullIdx; i++ {
+				protectedSnapshots[candidates[i].FullName] = true
+			}
+			metricDeltaChainProtected.WithLabelValues(w.name, instance).Set(float64(protectedCount))
+			w.l.WithFields(logrus.Fields{
+				"instance":      instance,
+				"full_snapshot": candidates[mostRecentFullIdx].FullName,
+				"protected":     protectedCount,
+			}).Debug("Protecting delta chain")
+		} else {
+			// All snapshots in candidates are deltas - no full snapshot found.
+			// This means the newest kept snapshot must be a delta too.
+			// We need to protect the chain so receivers can recover.
+			w.l.WithField("instance", instance).
+				Warn("No full snapshot found in removal candidates, protecting all deltas")
+			for _, ni := range candidates {
+				protectedSnapshots[ni.FullName] = true
+			}
+			metricDeltaChainProtected.WithLabelValues(w.name, instance).Set(float64(len(candidates)))
+		}
+	}
+
+	// Filter out protected snapshots
+	removalCandidates = lo.Filter(removalCandidates, func(ni snapshot.NameInfo, index int) bool {
+		if protectedSnapshots[ni.FullName] {
+			return doNotDelete
+		}
+		return continueEvaluation
+	})
+
+	// Clean up the metadata cache for snapshots that no longer exist
+	w.clearMetaCache(seen)
+
 	// Everything that is still in the removalCandidates can now be deleted,
 	// because we have determined there are newer snapshots for those instances,
-	// and we are skipping all the very recent ones.
+	// we are skipping all the very recent ones, and we've protected the delta chain.
 	nCleaned := 0
 	nError := 0
 	for _, ni := range removalCandidates {

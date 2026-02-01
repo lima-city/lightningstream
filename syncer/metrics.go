@@ -55,6 +55,43 @@ var (
 			Help: "Number of bytes stored successfully",
 		},
 	)
+
+	// Delta snapshot metrics
+	metricDeltaSnapshotsSent = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "lightningstream_syncer_delta_snapshots_sent_total",
+			Help: "Number of delta snapshots sent",
+		},
+		[]string{"lmdb"},
+	)
+	metricFullSnapshotsSent = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "lightningstream_syncer_full_snapshots_sent_total",
+			Help: "Number of full snapshots sent",
+		},
+		[]string{"lmdb"},
+	)
+	metricDeltaChainGaps = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "lightningstream_syncer_delta_chain_gaps_total",
+			Help: "Number of delta chain gaps detected (receiver side)",
+		},
+		[]string{"lmdb", "sender_instance"},
+	)
+	metricDeltaFullRequests = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "lightningstream_syncer_delta_full_requests_total",
+			Help: "Number of full snapshot requests written to storage",
+		},
+		[]string{"lmdb", "sender_instance"},
+	)
+	metricDeltaFullRequestsHonored = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "lightningstream_syncer_delta_full_requests_honored_total",
+			Help: "Number of full snapshot requests honored by sender",
+		},
+		[]string{"lmdb"},
+	)
 )
 
 func init() {
@@ -68,4 +105,11 @@ func init() {
 	prometheus.MustRegister(metricSnapshotsStoreFailedPermanently)
 	prometheus.MustRegister(metricSnapshotsStoreCalls)
 	prometheus.MustRegister(metricSnapshotsStoreBytes)
+
+	// Delta snapshot metrics
+	prometheus.MustRegister(metricDeltaSnapshotsSent)
+	prometheus.MustRegister(metricFullSnapshotsSent)
+	prometheus.MustRegister(metricDeltaChainGaps)
+	prometheus.MustRegister(metricDeltaFullRequests)
+	prometheus.MustRegister(metricDeltaFullRequestsHonored)
 }

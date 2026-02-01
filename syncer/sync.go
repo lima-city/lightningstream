@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -26,6 +27,11 @@ const (
 	// exist.
 	MaxConsecutiveSnapshotLoads = 10
 )
+
+// ErrDeltaChainGap is returned when a delta snapshot cannot be applied because
+// the receiver doesn't have the required base state. This signals that historical
+// snapshots should be fetched to recover.
+var ErrDeltaChainGap = errors.New("delta chain gap detected")
 
 // Sync opens the env and starts the two-way sync loop.
 func (s *Syncer) Sync(ctx context.Context) error {
@@ -216,6 +222,106 @@ func (s *Syncer) syncLoop(ctx context.Context, env *lmdb.Env, r *receiver.Receiv
 			actualTxnID, localChanged, err := s.LoadOnce(
 				ctx, env, instance, update, lastSyncedTxnID)
 			update.Close() // returns the DecompressedSnapshotToken
+
+			// Handle delta chain gap by fetching historical snapshots
+			if errors.Is(err, ErrDeltaChainGap) {
+				s.l.WithField("snapshot_instance", instance).
+					Info("Finding historical snapshots to recover from delta chain gap")
+
+				// Record the gap for metrics
+				metricDeltaChainGaps.WithLabelValues(s.name, instance).Inc()
+
+				// Find historical snapshots (returns NameInfo list, not loaded snapshots)
+				historicalSnapshots, histErr := r.FindHistoricalSnapshots(ctx, instance)
+				if histErr != nil {
+					s.l.WithError(histErr).Warn("Failed to find historical snapshots")
+					continue // Skip this snapshot, try again later
+				}
+
+				if len(historicalSnapshots) == 0 {
+					s.l.Warn("No historical snapshots found, waiting for sender to send full snapshot")
+
+					// Record the gap and potentially request a full snapshot
+					if s.c.DeltaSnapshots.AutoRecovery.Enabled {
+						shouldRequest := s.gapTracker.RecordGap(instance)
+						if shouldRequest {
+							s.l.WithField("snapshot_instance", instance).
+								Info("Too many consecutive gaps, requesting full snapshot from sender")
+							if err := s.fullRequestManager.RequestFull(ctx, instance); err != nil {
+								s.l.WithError(err).Warn("Failed to request full snapshot")
+							}
+						}
+					}
+					continue
+				}
+
+				// Load and apply historical snapshots one at a time to avoid memory exhaustion
+				recoverySucceeded := true
+				recoveryApplied := 0
+				for i, ni := range historicalSnapshots {
+					s.l.WithFields(logrus.Fields{
+						"file":  ni.FullName,
+						"index": i,
+						"total": len(historicalSnapshots),
+					}).Info("Loading historical snapshot")
+
+					// Load the snapshot (this acquires a memory token)
+					histUpdate, loadErr := r.LoadSnapshot(ctx, ni)
+					if loadErr != nil {
+						s.l.WithError(loadErr).WithField("file", ni.FullName).
+							Warn("Failed to load historical snapshot, skipping")
+						recoverySucceeded = false
+						continue
+					}
+
+					s.l.WithFields(logrus.Fields{
+						"file":     histUpdate.NameInfo.FullName,
+						"is_delta": histUpdate.Snapshot.Meta.FromLmdbTxnID > 0,
+					}).Info("Applying historical snapshot")
+
+					histTxnID, histLocalChanged, applyErr := s.LoadOnce(
+						ctx, env, instance, histUpdate, lastSyncedTxnID)
+					// Close immediately to release the memory token
+					histUpdate.Close()
+
+					if applyErr != nil {
+						if errors.Is(applyErr, ErrDeltaChainGap) {
+							// This shouldn't happen if we found a full snapshot, but handle gracefully
+							s.l.Warn("Unexpected delta chain gap in historical snapshots")
+							recoverySucceeded = false
+							continue
+						}
+						s.l.WithError(applyErr).Error("Failed to apply historical snapshot")
+						return applyErr
+					}
+
+					if !histLocalChanged {
+						lastSyncedTxnID = histTxnID
+					}
+					nLoads++
+					recoveryApplied++
+				}
+
+				// Only reset gap counter if recovery was fully successful
+				// (at least the full snapshot was applied and no failures occurred)
+				if s.c.DeltaSnapshots.AutoRecovery.Enabled && recoverySucceeded && recoveryApplied > 0 {
+					s.gapTracker.RecordSuccess(instance)
+				} else if s.c.DeltaSnapshots.AutoRecovery.Enabled && !recoverySucceeded {
+					// Recovery was incomplete, record as a gap to potentially request full
+					shouldRequest := s.gapTracker.RecordGap(instance)
+					if shouldRequest {
+						s.l.WithField("snapshot_instance", instance).
+							Info("Recovery incomplete, requesting full snapshot from sender")
+						if err := s.fullRequestManager.RequestFull(ctx, instance); err != nil {
+							s.l.WithError(err).Warn("Failed to request full snapshot")
+						}
+					}
+				}
+
+				utils.GC()
+				continue // Continue with the main loop
+			}
+
 			if err != nil {
 				return err
 			}
@@ -344,6 +450,39 @@ func (s *Syncer) LoadOnce(ctx context.Context, env *lmdb.Env, instance string, u
 
 	t0 := time.Now() // for performance measurements
 	snap := update.Snapshot
+
+	// Check if this is a delta snapshot
+	isDelta := snap.Meta.FromLmdbTxnID > 0
+	if isDelta {
+		baseTxnID := header.TxnID(snap.Meta.FromLmdbTxnID)
+		lastLoaded, hasLastLoaded := s.lastLoadedTxnIDByInstance[instance]
+
+		// Delta chain validation: ensure we haven't missed any snapshots.
+		// A delta is only valid if its base TxnID matches or is less than
+		// what we last loaded from this instance.
+		//
+		// IMPORTANT: If we haven't loaded any snapshot from this instance yet
+		// (hasLastLoaded is false, e.g. after restart), we MUST reject the
+		// delta because we cannot guarantee we have the base state required
+		// to apply it safely.
+		if !hasLastLoaded || baseTxnID > lastLoaded {
+			s.l.WithFields(logrus.Fields{
+				"snapshot_instance":    instance,
+				"delta_base_txn_id":    baseTxnID,
+				"last_loaded_txn_id":   lastLoaded,
+				"has_last_loaded":      hasLastLoaded,
+				"snapshot_lmdb_txn_id": snap.Meta.LmdbTxnID,
+			}).Warn("Delta chain gap or fresh start detected, will fetch historical snapshots")
+			// Return ErrDeltaChainGap to signal that historical snapshots should be fetched
+			return 0, false, ErrDeltaChainGap
+		}
+
+		s.l.WithFields(logrus.Fields{
+			"snapshot_instance": instance,
+			"delta_base_txn_id": baseTxnID,
+			"delta_txn_id":      snap.Meta.LmdbTxnID,
+		}).Debug("Loading delta snapshot")
+	}
 
 	var tTxnAcquire time.Time
 	var tShadow1Start time.Time
@@ -531,6 +670,12 @@ func (s *Syncer) LoadOnce(ctx context.Context, env *lmdb.Env, instance string, u
 		txnID = header.TxnID(info.LastTxnID)
 	}
 
+	// Determine snapshot type for logging
+	snapshotType := "full"
+	if isDelta {
+		snapshotType = "delta"
+	}
+
 	ts := snapshot.NameTimestampFromNano(header.Timestamp(snap.Meta.TimestampNano))
 	l := s.l.WithFields(logrus.Fields{
 		"time_total":            utils.TimeDiff(tLoaded, t0),
@@ -540,6 +685,7 @@ func (s *Syncer) LoadOnce(ctx context.Context, env *lmdb.Env, instance string, u
 		"shorthash":             snapshot.ShortHash(snap.Meta.InstanceID, ts),
 		"timestamp":             ts,
 		"kind":                  update.NameInfo.Kind,
+		"snapshot_type":         snapshotType,
 		"extra":                 update.NameInfo.Extra.String(),
 		"compressed_size_bytes": update.BlobSize.Bytes(),
 	})
@@ -555,6 +701,19 @@ func (s *Syncer) LoadOnce(ctx context.Context, env *lmdb.Env, instance string, u
 	}).Debug("Loaded remote update (with timings)")
 
 	s.lastByInstance[instance] = update.NameInfo.Timestamp
+
+	// Track the LMDB TxnID we loaded for delta chain validation
+	snapshotTxnID := header.TxnID(snap.Meta.LmdbTxnID)
+	if snapshotTxnID > 0 {
+		s.lastLoadedTxnIDByInstance[instance] = snapshotTxnID
+
+		// Persist the receiver state to survive restarts
+		s.receiverState.SetLastLoadedTxnID(instance, snapshotTxnID)
+		if err := s.receiverState.Save(); err != nil {
+			s.l.WithError(err).Warn("Failed to save receiver state")
+			// Continue - this is not fatal, just means we might need full recovery on restart
+		}
+	}
 
 	return txnID, localChanged, nil
 }

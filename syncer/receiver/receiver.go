@@ -6,16 +6,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/PowerDNS/lightningstream/syncer/events"
-	"github.com/PowerDNS/lightningstream/syncer/hooks"
-	"github.com/PowerDNS/lightningstream/utils/climit"
-	"github.com/PowerDNS/simpleblob"
-	"github.com/sirupsen/logrus"
-
 	"github.com/PowerDNS/lightningstream/config"
 	"github.com/PowerDNS/lightningstream/snapshot"
 	"github.com/PowerDNS/lightningstream/status/healthtracker"
+	"github.com/PowerDNS/lightningstream/syncer/events"
+	"github.com/PowerDNS/lightningstream/syncer/hooks"
 	"github.com/PowerDNS/lightningstream/utils"
+	"github.com/PowerDNS/lightningstream/utils/climit"
+	"github.com/PowerDNS/simpleblob"
+	"github.com/c2h5oh/datasize"
+	"github.com/sirupsen/logrus"
 )
 
 func New(st simpleblob.Interface, c config.Config, dbname string, l logrus.FieldLogger, inst string, ev *events.Events, h *hooks.Hooks) *Receiver {
@@ -283,6 +283,172 @@ func (r *Receiver) RunOnce(ctx context.Context, includingOwn bool) error {
 	}
 
 	return nil
+}
+
+// FindHistoricalSnapshots finds historical snapshots for an instance to recover
+// from a delta chain gap. It lists all snapshots, finds the most recent full snapshot,
+// and returns NameInfo for that full snapshot plus all subsequent deltas in chronological order.
+// The caller should load and apply these snapshots one at a time using LoadSnapshot to avoid
+// holding too many memory tokens at once.
+func (r *Receiver) FindHistoricalSnapshots(ctx context.Context, instance string) ([]snapshot.NameInfo, error) {
+	l := r.l.WithField("snapshot_instance", instance)
+	l.Info("Finding historical snapshots to recover from delta chain gap")
+
+	// List all snapshots
+	ls, err := r.st.List(ctx, r.prefix)
+	if err != nil {
+		return nil, fmt.Errorf("list snapshots: %w", err)
+	}
+
+	// Copy ignoredFilenames under lock to avoid data race
+	r.mu.Lock()
+	ignoredCopy := make(map[string]bool, len(r.ignoredFilenames))
+	for k, v := range r.ignoredFilenames {
+		ignoredCopy[k] = v
+	}
+	r.mu.Unlock()
+
+	// Filter and parse snapshots for this instance
+	var snapshots []snapshot.NameInfo
+	for _, name := range ls.Names() {
+		if ignoredCopy[name] {
+			continue
+		}
+		ni, err := snapshot.ParseName(name)
+		if err != nil {
+			continue
+		}
+		if ni.Kind != snapshot.KindSnapshot {
+			continue
+		}
+		if ni.InstanceID != instance {
+			continue
+		}
+		snapshots = append(snapshots, ni)
+	}
+
+	if len(snapshots) == 0 {
+		l.Warn("No snapshots found for instance")
+		return nil, nil
+	}
+
+	// Snapshots are already sorted by name (which includes timestamp) from List()
+	// They're in ascending order, so oldest first
+	l.WithField("count", len(snapshots)).Debug("Found historical snapshots")
+
+	// Download from newest to oldest to find the most recent full snapshot.
+	// We use loadSnapshotMeta to avoid acquiring memory tokens during the scan.
+	var fullSnapshotIdx = -1
+
+	for i := len(snapshots) - 1; i >= 0; i-- {
+		ni := snapshots[i]
+
+		l.WithFields(logrus.Fields{
+			"filename":  ni.FullName,
+			"timestamp": ni.TimestampString,
+			"index":     i,
+		}).Debug("Checking snapshot for full/delta status")
+
+		// Load just metadata to check if it's a full snapshot (no memory token held)
+		meta, err := r.loadSnapshotMeta(ctx, ni)
+		if err != nil {
+			l.WithError(err).WithField("filename", ni.FullName).Warn("Failed to load snapshot metadata")
+			continue
+		}
+
+		isDelta := meta.FromLmdbTxnID > 0
+
+		if !isDelta {
+			// Found a full snapshot!
+			l.WithFields(logrus.Fields{
+				"filename":  ni.FullName,
+				"timestamp": ni.TimestampString,
+			}).Info("Found full snapshot for recovery")
+			fullSnapshotIdx = i
+			break
+		}
+	}
+
+	if fullSnapshotIdx < 0 {
+		l.Warn("No full snapshot found in history")
+		return nil, nil
+	}
+
+	// Return the full snapshot plus all subsequent deltas (in chronological order)
+	result := snapshots[fullSnapshotIdx:]
+	l.WithField("count", len(result)).Info("Found historical snapshots for recovery")
+	return result, nil
+}
+
+// LoadSnapshot downloads and decompresses a single snapshot.
+// The caller is responsible for calling Close() on the returned Update to release memory tokens.
+func (r *Receiver) LoadSnapshot(ctx context.Context, ni snapshot.NameInfo) (snapshot.Update, error) {
+	return r.loadSnapshot(ctx, ni)
+}
+
+// loadSnapshotMeta downloads a snapshot and returns just its metadata.
+// This is used to check if a snapshot is full or delta without holding memory tokens.
+// Uses streaming decompression with a limited buffer to avoid OOM on large snapshots.
+func (r *Receiver) loadSnapshotMeta(ctx context.Context, ni snapshot.NameInfo) (*snapshot.Meta, error) {
+	// Download the snapshot (we need to download to decompress and read metadata)
+	data, err := r.st.Load(ctx, ni.FullName)
+	if err != nil {
+		r.storageLoadHealth.AddFailure(err)
+		return nil, err
+	}
+	r.storageLoadHealth.AddSuccess()
+
+	// Load just the metadata using streaming decompression to avoid OOM
+	meta, err := snapshot.LoadMetaOnlyStreaming(data)
+	if err != nil {
+		r.MarkCorrupt(ni.FullName, err)
+		return nil, err
+	}
+
+	return meta, nil
+}
+
+// loadSnapshot downloads and decompresses a single snapshot
+func (r *Receiver) loadSnapshot(ctx context.Context, ni snapshot.NameInfo) (snapshot.Update, error) {
+	// Limit number of downloaded compressed snapshots in memory
+	downloadToken := r.downloadSnapshotLimit.Acquire()
+
+	// Fetch the blob from the storage
+	data, err := r.st.Load(ctx, ni.FullName)
+	if err != nil {
+		downloadToken.Release()
+		return snapshot.Update{}, err
+	}
+
+	blobSize := datasize.ByteSize(len(data))
+
+	// Limit number of decompressed snapshots in memory
+	token := r.decompressedSnapshotLimit.Acquire()
+
+	msg, err := snapshot.LoadData(data)
+	if err != nil {
+		token.Release()
+		downloadToken.Release()
+		r.MarkCorrupt(ni.FullName, err)
+		return snapshot.Update{}, err
+	}
+
+	// Release the download token once we have decompressed
+	data = nil
+	downloadToken.Release()
+
+	return snapshot.Update{
+		Snapshot: msg,
+		NameInfo: ni,
+		BlobSize: blobSize,
+		OnClose: func(u *snapshot.Update) {
+			if u.Snapshot == nil {
+				return
+			}
+			u.Snapshot = nil
+			token.Release()
+		},
+	}, nil
 }
 
 func (r *Receiver) getDownloader(ctx context.Context, instance string) *Downloader {

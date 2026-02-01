@@ -50,6 +50,10 @@ const (
 	// DefaultMemoryDecompressedSnapshots is the number of decompressed snapshots
 	// we can keep in memory.
 	DefaultMemoryDecompressedSnapshots = 3
+
+	// DefaultDeltaForceFullInterval is the default interval at which a full
+	// snapshot is forced when delta snapshots are enabled.
+	DefaultDeltaForceFullInterval = time.Hour
 )
 
 var (
@@ -102,13 +106,14 @@ var (
 
 // Config is the config root object
 type Config struct {
-	Instance string          `yaml:"instance"`
-	LMDBs    map[string]LMDB `yaml:"lmdbs"`
-	Sweeper  Sweeper         `yaml:"sweeper"`
-	Storage  Storage         `yaml:"storage"`
-	HTTP     HTTP            `yaml:"http"`
-	Log      logger.Config   `yaml:"log"`
-	Health   Health          `yaml:"health"`
+	Instance       string          `yaml:"instance"`
+	LMDBs          map[string]LMDB `yaml:"lmdbs"`
+	Sweeper        Sweeper         `yaml:"sweeper"`
+	DeltaSnapshots DeltaSnapshots  `yaml:"delta_snapshots"`
+	Storage        Storage         `yaml:"storage"`
+	HTTP           HTTP            `yaml:"http"`
+	Log            logger.Config   `yaml:"log"`
+	Health         Health          `yaml:"health"`
 
 	// LMDBPollInterval is the minimum time between checking for new LMDB
 	// transactions. The check itself is fast, but this also serves to rate limit
@@ -196,6 +201,42 @@ type LMDB struct {
 	// to make it 32 bytes. This is useful to test an application's handling of
 	// the numExtra header field. This does not apply to shadow tables.
 	HeaderExtraPaddingBlock bool `yaml:"header_extra_padding_block"`
+}
+
+// DeltaSnapshots configures incremental snapshot support.
+// When enabled, Lightning Stream will send only entries changed since the
+// last successful snapshot upload, significantly reducing bandwidth and storage.
+type DeltaSnapshots struct {
+	// Enabled controls whether delta snapshots are used.
+	// IMPORTANT: All instances must be upgraded before enabling this,
+	// as older receivers will incorrectly apply deltas as full snapshots.
+	// Default: false
+	Enabled bool `yaml:"enabled"`
+
+	// ForceFullInterval determines how often a full snapshot is forced,
+	// even when delta snapshots are enabled. This ensures receivers can
+	// recover from any delta chain breaks.
+	// Default: 1h
+	ForceFullInterval time.Duration `yaml:"force_full_interval"`
+
+	// AutoRecovery configures automatic recovery from delta chain breaks.
+	AutoRecovery DeltaAutoRecovery `yaml:"auto_recovery"`
+}
+
+// DeltaAutoRecovery configures automatic recovery from delta chain breaks.
+type DeltaAutoRecovery struct {
+	// Enabled controls whether automatic recovery is enabled.
+	// When enabled, receivers will request full snapshots from senders
+	// when they detect delta chain gaps.
+	// Default: true
+	Enabled bool `yaml:"enabled"`
+
+	// MaxConsecutiveGaps is the number of consecutive delta chain gaps
+	// from the same sender before a full snapshot request is written.
+	// This prevents requesting a full on every single gap (which might
+	// be transient).
+	// Default: 3
+	MaxConsecutiveGaps int `yaml:"max_consecutive_gaps"`
 }
 
 // Sweeper settings for the LMDB sweeper that removed deleted entries after
@@ -483,6 +524,15 @@ func Default() Config {
 			FirstInterval:   10 * time.Minute,
 			LockDuration:    50 * time.Millisecond,
 			ReleaseDuration: 50 * time.Millisecond,
+		},
+
+		DeltaSnapshots: DeltaSnapshots{
+			Enabled:           false,
+			ForceFullInterval: DefaultDeltaForceFullInterval,
+			AutoRecovery: DeltaAutoRecovery{
+				Enabled:            true,
+				MaxConsecutiveGaps: 3,
+			},
 		},
 
 		Storage: Storage{
