@@ -146,6 +146,17 @@ var snapshotsDumpCmd = &cobra.Command{
 			return err
 		}
 
+		// Configure snapshot encryption for decryption
+		// Default to allowing both encrypted and unencrypted snapshots
+		if conf.Storage.Encryption != nil && conf.Storage.Encryption.Passphrase != "" {
+			// Derive master key once (this is a read-only command, so no encryption)
+			snapshot.SetEncryptionConfig(
+				false, // Don't encrypt (this is read-only)
+				conf.Storage.Encryption.Passphrase,
+				conf.Storage.Encryption.GetAllowUnencrypted(),
+			)
+		}
+
 		// Load snapshot
 		var data []byte
 		if local {

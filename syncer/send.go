@@ -316,7 +316,8 @@ func (s *Syncer) SendOnce(ctx context.Context, env *lmdb.Env) (txnID header.TxnI
 		snapshotType = "delta"
 	}
 
-	s.l.WithFields(logrus.Fields{
+	// Build log fields
+	logFields := logrus.Fields{
 		"time_acquire":      utils.TimeDiff(tTxnAcquire, t0),
 		"time_copy_shadow":  tShadow.Sub(tTxnAcquire).Round(time.Millisecond),
 		"time_dump":         tDumped.Sub(tShadow).Round(time.Millisecond),
@@ -331,7 +332,18 @@ func (s *Syncer) SendOnce(ctx context.Context, env *lmdb.Env) (txnID header.TxnI
 		"snapshot_kind":     ni.Kind,
 		"snapshot_type":     snapshotType,
 		"txnID":             txnID,
-	}).Info("Stored snapshot")
+	}
+
+	// Add encryption fields if encrypted
+	if dds.EncryptedSize > 0 {
+		logFields["encryption_status"] = "encrypted"
+		logFields["time_encrypt"] = dds.TEncrypted.Round(time.Millisecond)
+		logFields["encrypted_size"] = dds.EncryptedSize.HumanReadable()
+	} else {
+		logFields["encryption_status"] = "unencrypted"
+	}
+
+	s.l.WithFields(logFields).Info("Stored snapshot")
 
 	if ni.Kind == snapshot.KindSnapshot {
 		s.lastSnapshotTime = time.Now()

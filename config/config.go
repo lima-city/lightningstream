@@ -350,6 +350,32 @@ type Storage struct {
 	Cleanup Cleanup `yaml:"cleanup"`
 
 	RootPath string `yaml:"root_path,omitempty"` // Deprecated: use options.root_path for fs
+
+	// Encryption configuration for snapshots at rest
+	Encryption *Encryption `yaml:"encryption"`
+}
+
+// Encryption contains snapshot encryption configuration
+type Encryption struct {
+	// Enabled turns on AES-256-GCM encryption for snapshots
+	Enabled bool `yaml:"enabled"`
+
+	// Passphrase is used to derive the encryption key via Argon2id
+	// SECURITY: Use environment variables, never hardcode
+	Passphrase string `yaml:"passphrase"`
+
+	// AllowUnencrypted allows reading unencrypted snapshots (for migration)
+	// Set to false after all snapshots are encrypted for strict mode
+	// If nil, defaults to true for backward compatibility
+	AllowUnencrypted *bool `yaml:"allow_unencrypted"`
+}
+
+// GetAllowUnencrypted returns the AllowUnencrypted value, defaulting to true if not set
+func (e *Encryption) GetAllowUnencrypted() bool {
+	if e == nil || e.AllowUnencrypted == nil {
+		return true // Default to allowing unencrypted for backward compatibility
+	}
+	return *e.AllowUnencrypted
 }
 
 // Cleanup contains storage cleanup configuration. When enabled, this will clean
@@ -442,6 +468,21 @@ func (c Config) Check() error {
 	if c.MemoryDecompressedSnapshots < 1 {
 		return fmt.Errorf("memory_decompressed_snapshots: positive number required")
 	}
+
+	// Validate encryption configuration
+	if c.Storage.Encryption != nil && c.Storage.Encryption.Enabled {
+		if c.Storage.Encryption.Passphrase == "" {
+			return fmt.Errorf("storage.encryption: passphrase required when encryption is enabled")
+		}
+		if len(c.Storage.Encryption.Passphrase) < 16 {
+			return fmt.Errorf("storage.encryption: passphrase must be at least 16 characters")
+		}
+		// Note: We don't warn about plaintext passphrases here because env vars are
+		// already expanded by the time Check() is called, so we can't distinguish
+		// between "${VAR}" (good) and "hardcoded-value" (bad). Users should follow
+		// the security guidance in the example config.
+	}
+
 	return nil
 }
 
@@ -469,6 +510,10 @@ func (c Config) String() string {
 				opt[key] = "***"
 			}
 		}
+	}
+	// Mask encryption passphrase
+	if cc.Storage.Encryption != nil && cc.Storage.Encryption.Passphrase != "" {
+		cc.Storage.Encryption.Passphrase = "***"
 	}
 	y, err := yaml.Marshal(cc)
 	if err != nil {

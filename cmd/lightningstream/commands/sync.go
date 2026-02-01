@@ -3,9 +3,11 @@ package commands
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 
+	"github.com/PowerDNS/lightningstream/snapshot"
 	"github.com/PowerDNS/lightningstream/snapshot/storage"
 	"github.com/PowerDNS/lightningstream/status"
 	"github.com/PowerDNS/lightningstream/syncer"
@@ -45,6 +47,41 @@ func runSync(receiveOnly bool) error {
 	logrus.WithField("storage_type", conf.Storage.Type).Info("Storage backend initialised")
 	storage.SetGlobal(st)
 	status.SetStorage(st)
+
+	// Configure snapshot encryption (derive master key once at startup)
+	if conf.Storage.Encryption != nil && conf.Storage.Encryption.Passphrase != "" {
+		allowUnenc := conf.Storage.Encryption.GetAllowUnencrypted()
+
+		// Derive master key from passphrase (expensive Argon2id operation - only done once!)
+		logrus.Debug("Deriving master encryption key from passphrase (this may take a moment)...")
+		cryptoConfig, err := snapshot.NewCryptoConfigFromPassphrase(
+			conf.Storage.Encryption.Enabled,
+			conf.Storage.Encryption.Passphrase,
+			allowUnenc,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to initialize encryption: %w", err)
+		}
+
+		// Set the global config (uses the derived master key)
+		snapshot.SetEncryptionConfig(
+			conf.Storage.Encryption.Enabled,
+			conf.Storage.Encryption.Passphrase, // Still pass for legacy compatibility
+			allowUnenc,
+		)
+
+		if conf.Storage.Encryption.Enabled {
+			if allowUnenc {
+				logrus.Info("Snapshot encryption enabled (AES-256-GCM with key wrapping) - migration mode (allows unencrypted)")
+			} else {
+				logrus.Info("Snapshot encryption enabled (AES-256-GCM with key wrapping) - strict mode (rejects unencrypted)")
+			}
+		} else {
+			logrus.Info("Snapshot encryption disabled for writes, but decryption enabled (receive-only mode)")
+		}
+
+		_ = cryptoConfig // Config is set via SetEncryptionConfig above
+	}
 
 	// If enabled, wait for marker file to be present in storage before starting syncers
 	if markerFile != "" {

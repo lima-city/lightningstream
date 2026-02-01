@@ -298,6 +298,31 @@ storage:
     # changes.
     remove_old_instances_interval: 168h   # 1 week
 
+  # Snapshot encryption at rest. Protects snapshots in storage from unauthorized
+  # access while maintaining backward compatibility with unencrypted snapshots.
+  # Uses AES-256-GCM authenticated encryption with Argon2id key derivation.
+  # Disabled by default.
+  encryption:
+    # Enable AES-256-GCM encryption for new snapshots
+    # Set to false for receive-only mode (can decrypt but won't encrypt)
+    #enabled: false
+
+    # Passphrase for encryption/decryption (minimum 16 characters, 32+ recommended)
+    # SECURITY WARNING: Always use environment variables, never hardcode!
+    # Generate a strong passphrase with: openssl rand -base64 32
+    # Store in K8s Secrets, AWS Secrets Manager, Vault, etc.
+    #
+    # Note: You can provide a passphrase even when enabled=false to support
+    # receive-only mode where this instance can decrypt snapshots from other
+    # instances but doesn't encrypt its own snapshots.
+    #passphrase: ${LIGHTNINGSTREAM_ENCRYPTION_KEY}
+
+    # Allow reading unencrypted snapshots (for migration from unencrypted to encrypted)
+    # Set to false after all old snapshots are cleaned up for strict mode
+    # Default: true (allows both encrypted and unencrypted for backward compatibility)
+    # Explicitly set to false to enable strict mode (reject unencrypted snapshots)
+    #allow_unencrypted: true
+
 # HTTP server with status page, Prometheus metrics and /healthz endpoint.
 # Disabled by default.
 http:
